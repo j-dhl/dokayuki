@@ -29,6 +29,19 @@ def _repo(a):
     return a.repo or os.environ.get("GITHUB_REPOSITORY")
 
 
+def _state_releases(repo: str) -> list[dict]:
+    """All state-* releases, newest first (paged; an API error raises instead of being iterated as data)."""
+    rels, page = [], 1
+    while True:
+        r = requests.get(f"{API}/repos/{repo}/releases", headers=_hdr(), params={"per_page": 100, "page": page}, timeout=60)
+        r.raise_for_status(); batch = r.json()
+        rels += batch
+        if len(batch) < 100:
+            break
+        page += 1
+    return sorted([x for x in rels if x["tag_name"].startswith("state-")], key=lambda x: x["tag_name"], reverse=True)
+
+
 def pack() -> list[Path]:
     out = ROOT / "state_pack"; out.mkdir(exist_ok=True)
     tar = out / "state.tar"
@@ -37,17 +50,19 @@ def pack() -> list[Path]:
             if (p.is_file() and p.name != "README.md" and "requests.json" not in p.name
                     and "grib" not in p.relative_to(STATE).parts):
                 t.add(p, arcname=str(p.relative_to(STATE)))
-    parts = []
+    for stale in out.glob("state.tar.[0-9]*"):
+        stale.unlink()
+    parts, sums, size = [], {}, tar.stat().st_size
     with open(tar, "rb") as fh:
-        i = 0
-        while True:
-            buf = fh.read(CHUNK)
-            if not buf:
-                break
-            part = out / f"state.tar.{i:03d}"; part.write_bytes(buf); parts.append(part); i += 1
+        for i in range(max(1, -(-size // CHUNK))):
+            # copy in 8 MB blocks and hash on the way, so a 1.9 GB part is never held in memory
+            part, h, left = out / f"state.tar.{i:03d}", hashlib.sha256(), CHUNK
+            with open(part, "wb") as po:
+                while left and (buf := fh.read(min(8 << 20, left))):
+                    po.write(buf); h.update(buf); left -= len(buf)
+            parts.append(part); sums[part.name] = h.hexdigest()
     tar.unlink()
-    manifest = {"created": dt.datetime.now(dt.timezone.utc).isoformat(), "parts": [p.name for p in parts],
-                "sha256": {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in parts}}
+    manifest = {"created": dt.datetime.now(dt.timezone.utc).isoformat(), "parts": [p.name for p in parts], "sha256": sums}
     (out / "manifest.json").write_text(json.dumps(manifest, indent=1))
     return parts + [out / "manifest.json"]
 
@@ -62,9 +77,7 @@ def upload(a):
         with open(f, "rb") as fh:
             up = requests.post(rel["upload_url"].split("{")[0], params={"name": f.name}, headers={**_hdr(), "Content-Type": "application/octet-stream"}, data=fh, timeout=3600)
             up.raise_for_status()
-    rels = requests.get(f"{API}/repos/{repo}/releases", headers=_hdr(), params={"per_page": 100}, timeout=60).json()
-    state_rels = sorted([x for x in rels if x["tag_name"].startswith("state-")], key=lambda x: x["tag_name"], reverse=True)
-    for old in state_rels[a.keep:]:
+    for old in _state_releases(repo)[a.keep:]:
         requests.delete(f"{API}/repos/{repo}/releases/{old['id']}", headers=_hdr(), timeout=60)
         requests.delete(f"{API}/repos/{repo}/git/refs/tags/{old['tag_name']}", headers=_hdr(), timeout=60)
     print("uploaded", tag)
@@ -72,18 +85,23 @@ def upload(a):
 
 def download(a):
     repo = _repo(a)
-    rels = requests.get(f"{API}/repos/{repo}/releases", headers=_hdr(), params={"per_page": 100}, timeout=60).json()
-    state_rels = sorted([x for x in rels if x["tag_name"].startswith("state-")], key=lambda x: x["tag_name"], reverse=True)
+    state_rels = _state_releases(repo)
     if not state_rels:
         print("no state release yet; starting from an empty state/"); STATE.mkdir(exist_ok=True); return
     rel = state_rels[0]; out = ROOT / "state_pack"; out.mkdir(exist_ok=True)
     assets = {x["name"]: x for x in rel["assets"]}
-    manifest = json.loads(requests.get(assets["manifest.json"]["url"], headers={**_hdr(), "Accept": "application/octet-stream"}, timeout=60).content)
+    mr = requests.get(assets["manifest.json"]["url"], headers={**_hdr(), "Accept": "application/octet-stream"}, timeout=60)
+    mr.raise_for_status(); manifest = mr.json()
     with open(out / "state.tar", "wb") as tar:
         for name in manifest["parts"]:
-            data = requests.get(assets[name]["url"], headers={**_hdr(), "Accept": "application/octet-stream"}, timeout=3600).content
-            assert hashlib.sha256(data).hexdigest() == manifest["sha256"][name], f"checksum mismatch {name}"
-            tar.write(data)
+            # stream each part (up to 1.9 GB) straight to disk instead of holding it in memory
+            h = hashlib.sha256()
+            with requests.get(assets[name]["url"], headers={**_hdr(), "Accept": "application/octet-stream"}, timeout=3600, stream=True) as r:
+                r.raise_for_status()
+                for buf in r.iter_content(chunk_size=8 << 20):
+                    h.update(buf); tar.write(buf)
+            if h.hexdigest() != manifest["sha256"][name]:
+                raise RuntimeError(f"checksum mismatch {name}")
     STATE.mkdir(exist_ok=True)
     with tarfile.open(out / "state.tar") as t:
         t.extractall(STATE, filter="data")
