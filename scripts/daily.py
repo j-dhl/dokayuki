@@ -98,8 +98,11 @@ def main():
             # never needs much of the budget; S2S gets the rest, since a single CY48R1 (101-
             # member) live month can take 20-30 min to decode on its own.
             for name, update, share in (("ERA5 update", era5_update, 0.05), ("S2S update", s2s_update, 0.9)):
+                left = budget * share - (time.time() - t0)
+                if left < 60:   # earlier stages used this stage's share; a negative timeout would just fail
+                    log.warning("%s skipped: %.0fs of its budget left", name, left); continue
                 try:
-                    update(budget * share - (time.time() - t0))
+                    update(left)
                 except Exception as e:  # noqa: BLE001
                     log.warning("%s failed, continuing with existing state: %r", name, e)
         d = refit_and_forecast()
