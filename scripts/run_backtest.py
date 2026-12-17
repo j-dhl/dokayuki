@@ -70,6 +70,27 @@ def winters_with_data(fc: xr.DataArray, lead: int, candidates: list[str], min_we
     return [w for w in candidates if counts.get(w, 0) >= min_weeks]
 
 
+def observed_drivers(path: Path, init: dt.date) -> dict:
+    """AO and MJO as observed on or before ``init`` from the table daily.py writes, so a real run never
+    publishes the placeholder values. Missing table or columns leave the placeholders in place."""
+    if not path.exists():
+        log.warning("no %s; drivers panel keeps placeholder AO/MJO values", path.name)
+        return {}
+    df = pd.read_parquet(path)
+    df = df[df.index <= pd.Timestamp(init)]
+    out = {}
+    if "ao" in df and df["ao"].notna().any():
+        s = df["ao"].dropna()
+        out["ao"] = {"value": round(float(s.iloc[-1]), 2), "date": str(s.index[-1].date())}
+    cols = ["mjo_amp", "mjo_cos", "mjo_sin", "mjo_phase"]
+    if all(c in df for c in cols) and df[cols].notna().all(axis=1).any():
+        r = df[cols].dropna(); t, r = r.index[-1], r.iloc[-1]
+        amp = float(r["mjo_amp"])
+        out["mjo"] = {"phase": int(r["mjo_phase"]), "amp": round(amp, 2), "rmm1": round(amp * float(r["mjo_cos"]), 2),
+                      "rmm2": round(amp * float(r["mjo_sin"]), 2), "date": str(t.date())}
+    return out
+
+
 def main():
     p = argparse.ArgumentParser(); p.add_argument("--synthetic", action="store_true"); p.add_argument("--forecast-only", action="store_true")
     p.add_argument("--n-after", type=int, default=0)
@@ -85,6 +106,7 @@ def main():
     locked = tuple(season["locked_final_exam_winters"]); t0, t1 = season["test_winters"]
     y0, y1 = int(t0[:4]), int(t1[:4])
     test_winters = [f"{y}/{str(y + 1)[-2:]}" for y in range(y0, y1 + 1)]
+    configured_winters = list(test_winters)
     val_winter = season["duet_validation_winter"]
     keys = ["MOI", "SJI", "SHI", "EAT"] if a.synthetic else None
     results, duet_results, site_skill, cdfs_by_lead = [], [], {}, {}
@@ -93,9 +115,10 @@ def main():
             truth, sources = synthetic_sources(lead, keys)
         else:
             truth, sources, keys = real_sources(lead)
-            have = winters_with_data(sources[0].fc, lead, test_winters)
-            if have != test_winters:
-                log.warning("lead %d: forecasts cover %s of the configured test winters %s; scoring those", lead, have, test_winters)
+            # filter the configured list each lead, so one lead's gaps don't narrow the next lead's winters
+            have = winters_with_data(sources[0].fc, lead, configured_winters)
+            if have != configured_winters:
+                log.warning("lead %d: forecasts cover %s of the configured test winters %s; scoring those", lead, have, configured_winters)
                 test_winters = have
             log.info("lead %d: targets %s, sources %s, test winters %s", lead, keys, [s.name for s in sources], test_winters)
         gt_delta = cfg.time.gt_delta(lead)
@@ -131,6 +154,8 @@ def main():
     init = max(set.intersection(*inits)).date()   # the latest issue that has both leads scored
     drivers = {"ao": {"value": 0.0, "date": str(init)}, "mjo": {"phase": 1, "amp": 0.5, "rmm1": None, "rmm2": None, "date": str(init)},
                "vortex": {"u10": 20.0, "state": "normal", "date": str(init)}, "sst_anom": 0.0, "recent_snow": {}}
+    if not a.synthetic:
+        drivers.update(observed_drivers(ROOT / "state" / "obs_indices.parquet", init))
     d = assemble_forecast(issued=init + dt.timedelta(days=2), init=init, index_cdfs=cdfs_by_lead, index_defs=defs, index_skill=site_skill,
                           snow=None, drivers=drivers)
     d["references"] = render_refs(); d["preview"] = a.synthetic
