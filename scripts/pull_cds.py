@@ -40,13 +40,24 @@ def jobs(cfg, snow, years, recent):
     return out
 
 
+def needs_pull(target: Path, year: int, recent: bool) -> bool:
+    """A (field, year) file is pulled if missing; in --recent mode also if it was written before that
+    year's October-December days had all landed in ERA5T (about 5 days' latency, so before 15 Jan of
+    the next year). Otherwise the previous year's file, last written in late December, would keep its
+    missing final days for good once the calendar year rolls over."""
+    if not target.exists():
+        return True
+    written = pd.Timestamp(target.stat().st_mtime, unit="s")
+    return recent and written < pd.Timestamp(year + 1, 1, 15)
+
+
 def main():
     p = argparse.ArgumentParser(); p.add_argument("--start", type=int, default=1979); p.add_argument("--end", type=int, default=pd.Timestamp.utcnow().year)
     p.add_argument("--recent", action="store_true", help="only the current and previous year"); p.add_argument("--budget-s", type=float, default=3600); p.add_argument("--dry-run", action="store_true")
     a = p.parse_args(); logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
     cfg, snow = RegionConfig.load(), SnowConfig.load()
     years = [a.end - 1, a.end] if a.recent else list(range(a.start, a.end + 1))
-    todo = [j for j in jobs(cfg, snow, years, a.recent) if not (OUT / f"{j[0]}_{j[1]}.nc").exists() or a.recent and j[1] >= a.end]
+    todo = [j for j in jobs(cfg, snow, years, a.recent) if needs_pull(OUT / f"{j[0]}_{j[1]}.nc", j[1], a.recent)]
     log.info("%d CDS requests to run (%d already stored)", len(todo), len(jobs(cfg, snow, years, a.recent)) - len(todo))
     if a.dry_run:
         for f, y, ds, req in todo[:5]: log.info("%s %s %s %s", f, y, ds, {k: v for k, v in req.items() if k != "day"})
@@ -57,7 +68,11 @@ def main():
             log.warning("budget exhausted; resume next run"); return 0
         target = OUT / f"{f}_{y}.nc"
         log.info("retrieving %s %s", f, y)
-        client.retrieve(ds, req, str(target))
+        # write to a temp name and rename, so a run killed mid-download (daily.py's hard timeout)
+        # leaves no truncated .nc that the existence check would then treat as done
+        part = target.with_suffix(".nc.part")
+        client.retrieve(ds, req, str(part))
+        part.replace(target)
     return 0
 
 

@@ -16,3 +16,4 @@ docs/screenshots/*.tmp
 logs/
 .env
 .env.*
+state_pack/
